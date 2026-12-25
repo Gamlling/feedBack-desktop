@@ -1,11 +1,11 @@
-# Rocksmith jako drugie wejście
+# Rocksmith as the second input
 
-Gałąź bazuje na GP-50 i GC7. Drugie wejście może pracować w 48 kHz, kiedy silnik używa 44,1 kHz. Sygnał jest przeliczany przed detekcją, a odsłuch trafia do wspólnego wyjścia.
+This branch builds on the GP-50 and GC7 baseline. The second input can capture at 48 kHz while the engine runs at 44.1 kHz. Capture is converted before note detection, and the second instrument is mixed into the common playback output.
 
-## Weryfikacja
+## Verification
 
-- Test konwersji w `tests/extra_input_resampler.cpp` obejmuje ciągłość między blokami, izolację kanałów i filtrację.
-- Test w `tests/gp50_resampler.cpp` sprawdza istniejący tor GP-50.
-- Do wykonania pozostaje build Windows x64 dla Electron 35 i próba na fizycznym zestawie. Sprawdź, czy GP-50 utrzymuje 32 próbki, oba panele reagują osobno i oba instrumenty słychać na wspólnych głośnikach.
+- `tests/extra_input_resampler.cpp` covers continuity across blocks, channel isolation, and filtering.
+- `tests/gp50_resampler.cpp` covers the existing GP-50 output path.
+- The Windows x64 build for Electron 35 and hardware testing are pending. With the GP-50 set to 32 samples and Rocksmith assigned as the second input, check that the panels detect independently and that both instruments play through the shared speakers.
 
-Procedura kompilacji i przypięte zależności są w [notatkach GP-50](BUILD_GP50_TEST2.txt).
+See the [GP-50 build notes](BUILD_GP50_TEST2.txt) for the build procedure and pinned dependencies.
