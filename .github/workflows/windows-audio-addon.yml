@@ -1,0 +1,62 @@
+name: Build Windows Audio Addon
+
+on:
+  push:
+    branches: [rocksmith-input]
+    paths:
+      - '.github/workflows/windows-audio-addon.yml'
+      - 'src/audio/**'
+      - 'src/vst-host/**'
+      - 'cmake/**'
+      - 'scripts/build-audio.sh'
+      - 'CMakeLists.txt'
+      - '.gitmodules'
+      - 'package.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rocksmith-windows-audio-addon
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          architecture: x64
+
+      - name: Install build dependencies
+        run: npm install --ignore-scripts --no-save electron@35.0.0
+
+      - name: Build native audio addon
+        shell: bash
+        run: |
+          set -e
+          test "$(node -p "require('electron/package.json').version")" = 35.0.0
+          npm run build:audio
+
+      - name: Verify addon load
+        run: >
+          node -e "const addon = require('./build/Release/slopsmith_audio.node');
+          for (const name of ['getDeviceTypes', 'bindInputDevice'])
+          if (typeof addon[name] !== 'function') throw new Error('Missing export: ' + name);"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: feedback-rocksmith-audio-windows-x64
+          path: |
+            build/Release/slopsmith_audio.node
+            build/Release/onnxruntime*.dll
+            build/Release/slopsmith-vst-host.exe
+          if-no-files-found: error
