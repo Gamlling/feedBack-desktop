@@ -28,6 +28,10 @@ int SourcePool::addResolved(int inputChannel, int deviceKey,
     SourceChain& src = *sources[(size_t) slot];
     src.setInputChannel(inputChannel);
     src.setDeviceKey(deviceKey);
+    // Keep the main capture from being monitored twice. An independent input
+    // has no primary monitor, so player 2 can hear it through the shared mix.
+    src.setMonitorMute(deviceKey == 0);
+    src.setMonitorKill(false);
     // Inherit the bound device's capture-latency correction (0 for the primary).
     src.setVerifierAutoOffset(latencyDeltaSec);
     // Clear any MANUAL offset left on this pooled chain by a previous player — a

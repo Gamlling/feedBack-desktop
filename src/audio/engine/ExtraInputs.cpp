@@ -19,10 +19,15 @@ void ExtraInputs::slotCallback(int slot, const float* const* inputData, int numI
 
     const SourcePool::CallbackGuard cbGuard(pool, s.deviceKey);
 
-    // Clamp to the per-slot scratch sized in slotAboutToStart so the hot
-    // loop never allocates if a reconfig race delivers a larger block.
-    const int cap = s.fanScratch.getNumSamples();
-    if (numSamples > cap) numSamples = cap;
+    numSamples = juce::jmin(numSamples, s.captureBlockCapacity);
+    if (s.convertCapture.load(std::memory_order_relaxed))
+    {
+        numSamples = s.captureConverter.process(inputData, numInputChannels, numSamples,
+                                                s.captureScratch.getArrayOfWritePointers());
+        inputData = s.captureScratch.getArrayOfReadPointers();
+        numInputChannels = s.captureScratch.getNumChannels();
+    }
+    if (numSamples <= 0) return;
 
     juce::AudioBuffer<float> mix;
     mix.setDataToReferTo(s.fanScratch.getArrayOfWritePointers(), 2, numSamples);
@@ -35,18 +40,28 @@ void ExtraInputs::slotAboutToStart(int slot, juce::AudioIODevice* device)
     if (slot < 0 || slot >= kMaxExtraInputDevices || device == nullptr) return;
     InputDeviceSlot& s = slots[(size_t) slot];
     const int bs = device->getCurrentBufferSizeSamples();
-    s.blockSize.store(bs, std::memory_order_relaxed);
-    // Prepare against this DEVICE's actual sample rate — the source of truth.
-    // bind() forces it to (and verifies it equals) the engine rate, so the
-    // verifier (which reads the engine-wide currentSampleRate) and the detectors
-    // agree. Reading the device here rather than assuming currentSampleRate keeps
-    // the prepare correct even if a future path opens it differently.
-    double sr = device->getCurrentSampleRate();
-    if (sr <= 0.0) sr = state.currentSampleRate.load(std::memory_order_relaxed);
-    s.sampleRate.store(sr, std::memory_order_relaxed);
-    // Size per-slot scratch generously (cold-start guard) on this device-management
-    // thread — never the RT thread.
-    const int cap = juce::jmax(bs, 2048);
+    const double engineRate = state.currentSampleRate.load(std::memory_order_relaxed);
+    const double reportedRate = device->getCurrentSampleRate();
+    const double captureRate = reportedRate > 0.0 ? reportedRate : engineRate;
+    if (!std::isfinite(captureRate) || !std::isfinite(engineRate)
+        || captureRate < 8000 || captureRate > 384000
+        || engineRate < 8000 || engineRate > 384000)
+        return;
+    const bool convertCapture = std::abs(captureRate - engineRate) > 1.0;
+    s.convertCapture.store(convertCapture, std::memory_order_relaxed);
+    s.captureBlockCapacity = juce::jmax(bs, 2048);
+    int cap = s.captureBlockCapacity;
+    int engineBlock = bs;
+    if (convertCapture)
+    {
+        const int channels = device->getActiveInputChannels().countNumberOfSetBits();
+        s.captureConverter.prepare(channels, captureRate, engineRate);
+        cap = s.captureConverter.outputCapacity(cap);
+        engineBlock = s.captureConverter.outputCapacity(bs);
+        s.captureScratch.setSize(channels, cap);
+    }
+    s.sampleRate.store(engineRate, std::memory_order_relaxed);
+    s.blockSize.store(engineBlock, std::memory_order_relaxed);
     s.fanScratch.setSize(2, cap, false, false, true);
     s.monitorScratch.setSize(2, cap, false, false, true);
     s.fanScratch.clear();
@@ -66,12 +81,15 @@ void ExtraInputs::slotAboutToStart(int slot, juce::AudioIODevice* device)
     // latency reported); the residual per-device offset is instead dialed in by the
     // user via setSourceVerifierOffset (a stable auto-measure isn't possible — the
     // value is device-specific and signal-level-confounded). 0 here = no auto shift.
-    const double deltaSec = (sr > 0.0) ? (double) (extraLatSamples - primaryLatSamples) / sr : 0.0;
+    const double filterDelay = convertCapture ? CaptureRateConverter::delay : 0.0;
+    const double deltaSec = (extraLatSamples + filterDelay) / captureRate
+                          - primaryLatSamples / engineRate;
     s.latencyDeltaSec.store(deltaSec, std::memory_order_relaxed);
 
     // Prepare each source bound to this device so its verifier/detectors run, and
     // apply the latency correction.
-    pool.prepareDeviceSources(s.deviceKey, sr, bs, deltaSec, true);
+    pool.prepareDeviceSources(s.deviceKey, engineRate, engineBlock, deltaSec, true);
+    s.generation.fetch_add(1, std::memory_order_relaxed);
     s.active.store(true, std::memory_order_release);
 }
 
@@ -188,13 +206,7 @@ juce::String ExtraInputs::bind(int deviceKey, const juce::String& deviceName)
     setup.inputChannels.setRange(0, inputChannelCount, true);
     setup.useDefaultInputChannels = false;
     setup.useDefaultOutputChannels = false;
-    // Force the extra device to the ENGINE's sample rate. Each SourceChain's
-    // verifier/detectors read the engine-wide currentSampleRate (bound by
-    // reference at construction), so an extra input running at a different rate
-    // (e.g. a 44.1 kHz device in a 48 kHz engine) would be scored on the wrong
-    // clock — skewing pitch/timing for every source bound to it. Matching the
-    // engine rate here (the OS/driver resamples if needed) keeps them coherent; a
-    // device that cannot do this rate fails the setup below and is rejected.
+    // Prefer the engine rate, but accept the actual device rate when different.
     const double engineSr = state.currentSampleRate.load(std::memory_order_relaxed);
     if (engineSr > 0.0)
         setup.sampleRate = engineSr;
@@ -205,6 +217,13 @@ juce::String ExtraInputs::bind(int deviceKey, const juce::String& deviceName)
     juce::String err;
     try { err = s.manager.setAudioDeviceSetup(setup, true); }
     catch (...) { s.manager.closeAudioDevice(); return "extra-input setAudioDeviceSetup threw"; }
+    if (err.isNotEmpty() && setup.sampleRate > 0.0)
+    {
+        s.manager.closeAudioDevice();
+        setup.sampleRate = 0.0;
+        try { err = s.manager.setAudioDeviceSetup(setup, true); }
+        catch (...) { s.manager.closeAudioDevice(); return "extra-input default-rate setup threw"; }
+    }
     if (err.isNotEmpty())
     {
         s.manager.closeAudioDevice();
@@ -217,15 +236,13 @@ juce::String ExtraInputs::bind(int deviceKey, const juce::String& deviceName)
         return "extra input device did not open";
     }
 
-    // Some backends accept the rate request but actually open at a different rate.
-    // Since the SourceChain verifier reads the engine-wide currentSampleRate, a
-    // mismatch would score this device on the wrong clock — reject rather than
-    // ship silently-wrong timing. (Tolerant of a sub-Hz rounding difference.)
-    if (engineSr > 0.0 && std::abs(extraDev->getCurrentSampleRate() - engineSr) > 1.0)
+    const double captureRate = extraDev->getCurrentSampleRate();
+    if (!std::isfinite(captureRate) || !std::isfinite(engineSr)
+        || captureRate < 8000 || captureRate > 384000
+        || engineSr < 8000 || engineSr > 384000)
     {
-        const juce::String got = juce::String(extraDev->getCurrentSampleRate());
         s.manager.closeAudioDevice();
-        return "extra input opened at " + got + " Hz, not the engine rate " + juce::String(engineSr) + " Hz";
+        return "invalid extra input or engine sample rate";
     }
 
     // The device opened + validated. Record the INTENT now (not before the fallible

@@ -7,7 +7,7 @@
 namespace slopsmith {
 // Output-thread-only state. No allocations or locks in render(). The nominal
 // ratio converts sample rates; a bounded fill servo tracks independent clocks.
-// Cubic interpolation is used for the 44.1 -> 48 kHz upsampling profile only.
+// Cubic interpolation serves the GP-50 output and extra-input monitor rings.
 class AsyncStereoResampler
 {
 public:
@@ -54,6 +54,13 @@ public:
             right[produced] = interpolate(rr, phase);
             phase += step;
             const auto used = static_cast<uint64_t>(phase);
+            if (used > w - r) {
+                r = w;
+                primed = false;
+                phase = 0;
+                ++produced;
+                break;
+            }
             r += used;
             phase -= used;
         }

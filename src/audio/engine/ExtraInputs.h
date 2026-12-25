@@ -4,18 +4,12 @@
 // phase 5 / §2.3, was "Phase 2: additional input devices" inside AudioEngine).
 // Each ADDITIONAL device (a 2nd/3rd USB interface) gets its own
 // AudioDeviceManager + callback running on its OWN hardware clock, packing
-// its sources' mixed monitor into its own SPSC ring. The engine's split
-// output callback drains + sums every active ring (drop-oldest absorbs each
-// device's drift independently — no cross-device resampling). deviceKey 0 =
-// the primary input manager; deviceKeys 1..kMaxExtraInputDevices map to
-// slots[deviceKey-1]. When any extra device is active the engine runs split.
-//
-// Moved verbatim from AudioEngine. The slots array stays PUBLIC so the split
-// output callback keeps its ring-drain loop unchanged; sources are prepared/
-// released through the bound SourcePool; engine format/run state through
-// EngineState; the primary manager reference serves the primary-device
-// checks (duplicate binding, latency delta, bindable enumeration).
+// its sources' mixed monitor into its own SPSC ring. Capture is converted
+// to the engine rate before scoring. The output callback adapts each ring
+// to the actual output clock when the playback rate differs.
 
+#include "AsyncStereoResampler.h"
+#include "CaptureRateConverter.h"
 #include "EngineState.h"
 #include "PackedStereoRing.h"
 #include "SourcePool.h"
@@ -67,6 +61,14 @@ public:
         std::atomic<double> latencyDeltaSec{0.0};
         // Audio-thread scratch — one set per slot since each slot's callback runs
         // on its own thread (can't share the primary's sourceMonitorScratch).
+        CaptureRateConverter captureConverter;
+        juce::AudioBuffer<float> captureScratch;
+        int captureBlockCapacity = 0;
+        std::atomic<bool> convertCapture{false};
+        // Only the output callback owns the monitor converter and its generation.
+        std::atomic<unsigned> generation{0};
+        unsigned outputGeneration = 0;
+        AsyncStereoResampler monitorConverter;
         juce::AudioBuffer<float> fanScratch;       // the 2ch mix target
         juce::AudioBuffer<float> monitorScratch;   // per-source render in the N>1 path
         int deviceKey = 0;                         // deviceKey this slot serves (slot+1)

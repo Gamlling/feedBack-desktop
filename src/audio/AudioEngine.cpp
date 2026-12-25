@@ -921,6 +921,7 @@ void AudioEngine::audioOutputAboutToStart(juce::AudioIODevice* device)
     if (sr > 0.0) state.outputSampleRate.store(sr, std::memory_order_relaxed);
     gp50OutputResampling = slopsmith::gp50ProfileEnabled();
     gp50Resampler.reset();
+    for (auto& slot : extraInputs.slots) slot.monitorConverter.reset();
     // The output device drives backing playback in split mode, so this is
     // where the stretcher gets sized for that side.
     backing.prepare(sr, bs);
@@ -1220,13 +1221,31 @@ void AudioEngine::audioOutputCallback(const float* const* /*inputData*/,
             buffer.setSample(1, i, outputPullScratchR[(size_t) i]);
     }
 
-    // Phase 2: sum every active EXTRA input device's ring on top of the primary's
-    // output. Each is an independent SPSC ring fed by that device's own callback at
-    // its own hardware clock; the same drop-oldest catch-up absorbs its drift, so
-    // two separate interfaces mix cleanly with no cross-device resampling.
+    // Extra capture monitors are mixed at the hardware output rate.
+    const double playbackRate = state.outputSampleRate.load(std::memory_order_relaxed);
     for (auto& s : extraInputs.slots)
     {
         if (! s.active.load(std::memory_order_acquire)) continue;
+        const auto generation = s.generation.load(std::memory_order_relaxed);
+        if (generation != s.outputGeneration)
+        {
+            s.monitorConverter.reset();
+            s.outputGeneration = generation;
+        }
+        const double monitorRate = s.sampleRate.load(std::memory_order_relaxed);
+        if (s.convertCapture.load(std::memory_order_relaxed)
+            || std::abs(monitorRate - playbackRate) > 1.0)
+        {
+            const int produced = s.monitorConverter.render(s.ring, outputPullScratchL.data(),
+                outputPullScratchR.data(), outSamples, monitorRate, playbackRate,
+                s.blockSize.load(std::memory_order_relaxed));
+            for (int i = 0; i < produced; ++i)
+            {
+                buffer.addSample(0, i, outputPullScratchL[(size_t) i]);
+                if (copyChannels > 1) buffer.addSample(1, i, outputPullScratchR[(size_t) i]);
+            }
+            continue;
+        }
         uint64_t er = s.ring.readIndex.load(std::memory_order_relaxed);
         const uint64_t ew = s.ring.writeIndex.load(std::memory_order_acquire);
         s.ring.resyncIfIndicesReset(er, ew);
