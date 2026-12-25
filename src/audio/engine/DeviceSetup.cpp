@@ -4,6 +4,7 @@
 // rateSupportedBy), which each site now calls instead of open-coding.
 
 #include "DeviceSetup.h"
+#include "Gp50Profile.h"
 
 #include <cmath>
 #include <cstdio>
@@ -228,6 +229,11 @@ DeviceOptions DeviceSetup::probeDual(const juce::String& inputTypeName,
                     }
                 }
             }
+            if (gp50ProfileEnabled() && inRates.contains(44100.0) && outRates.contains(48000.0))
+            {
+                options.sampleRates.clear();
+                options.sampleRates.add(44100.0);
+            }
             if (options.sampleRates.isEmpty())
             {
                 options.error = "Input and output devices share no common sample rate";
@@ -250,6 +256,16 @@ DeviceOptions DeviceSetup::probeDual(const juce::String& inputTypeName,
                         break;
                     }
                 }
+            }
+            // GP50 has independent input/output clocks and a resampler. The
+            // selector controls the input period; output picks its own supported
+            // period at apply time, so ASIO 64/128 need not appear in WASAPI.
+            if (gp50ProfileEnabled() && !outBufs.isEmpty())
+            {
+                options.bufferSizes.clear();
+                for (auto size : inBufs)
+                    if (size > 0 && size <= kOutputRingFrames)
+                        options.bufferSizes.addIfNotAlreadyThere(size);
             }
             // An empty intersection means there's no buffer size both sides
             // accept; setting compatible=false stops the UI from re-enabling
@@ -598,8 +614,11 @@ DeviceConfigResult DeviceSetup::applySplit(const DeviceConfig& config,
         res.error = "Device type not found";
         return res;
     }
-    if (!rateSupportedBy(inputType, config.inputDevice, true, config.sampleRate)
-     || !rateSupportedBy(outputType, config.outputDevice, false, config.sampleRate))
+    const bool gp50 = gp50ProfileEnabled();
+    const double inputRate = gp50 ? 44100.0 : config.sampleRate;
+    const double outputRate = gp50 ? 48000.0 : config.sampleRate;
+    if (!rateSupportedBy(inputType, config.inputDevice, true, inputRate)
+     || !rateSupportedBy(outputType, config.outputDevice, false, outputRate))
     {
         res.error = "Sample rate not supported by both input and output devices";
         return res;
@@ -617,7 +636,7 @@ DeviceConfigResult DeviceSetup::applySplit(const DeviceConfig& config,
 
     inSetup.inputDeviceName  = resolvedInputName;
     inSetup.outputDeviceName = "";
-    inSetup.sampleRate = config.sampleRate;
+    inSetup.sampleRate = inputRate;
     inSetup.bufferSize = config.bufferSize;
     inSetup.useDefaultInputChannels = false;
     inSetup.useDefaultOutputChannels = false;
@@ -693,7 +712,7 @@ DeviceConfigResult DeviceSetup::applySplit(const DeviceConfig& config,
     juce::AudioDeviceManager::AudioDeviceSetup outSetup;
     outSetup.inputDeviceName  = "";
     outSetup.outputDeviceName = resolvedOutputName;
-    outSetup.sampleRate = config.sampleRate;
+    outSetup.sampleRate = outputRate;
     outSetup.bufferSize = config.bufferSize;
     outSetup.useDefaultInputChannels = false;
     outSetup.useDefaultOutputChannels = false;
@@ -702,7 +721,28 @@ DeviceConfigResult DeviceSetup::applySplit(const DeviceConfig& config,
     {
         try {
             std::unique_ptr<juce::AudioIODevice> probe(outputType->createDevice(resolvedOutputName, {}));
-            if (probe) outputChannelCount = probe->getOutputChannelNames().size();
+            if (probe)
+            {
+                outputChannelCount = probe->getOutputChannelNames().size();
+                if (gp50)
+                {
+                    const auto sizes = probe->getAvailableBufferSizes();
+                    if (!sizes.contains(config.bufferSize))
+                    {
+                        int best = 0;
+                        // Prefer the smallest period >= the requested input
+                        // period. Never pass an unsupported period to WASAPI.
+                        for (auto size : sizes)
+                            if (size >= config.bufferSize && size <= kOutputRingFrames
+                                && (best == 0 || size < best)) best = size;
+                        if (best == 0)
+                            for (auto size : sizes)
+                                if (size > 0 && size <= kOutputRingFrames
+                                    && (best == 0 || size < best)) best = size;
+                        if (best > 0) outSetup.bufferSize = best;
+                    }
+                }
+            }
         } catch (...) {}
     }
     if (outputChannelCount <= 0) outputChannelCount = 2;
@@ -739,7 +779,8 @@ DeviceConfigResult DeviceSetup::applySplit(const DeviceConfig& config,
     const double outSr = outDev->getCurrentSampleRate();
     const int    outBs = outDev->getCurrentBufferSizeSamples();
 
-    if (!ratesMatch(inSr, outSr))
+    if ((!gp50 && !ratesMatch(inSr, outSr))
+        || (gp50 && (!ratesMatch(inSr, inputRate) || !ratesMatch(outSr, outputRate))))
     {
         res.error = "Input and output devices opened at different sample rates";
         rollbackOpenedDevices();
@@ -747,6 +788,7 @@ DeviceConfigResult DeviceSetup::applySplit(const DeviceConfig& config,
     }
 
     state.currentSampleRate.store(inSr, std::memory_order_relaxed);
+    state.outputSampleRate.store(outSr, std::memory_order_relaxed);
     state.inputBlockSize.store(inBs, std::memory_order_relaxed);
     state.outputBlockSize.store(outBs, std::memory_order_relaxed);
 

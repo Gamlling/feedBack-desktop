@@ -3,6 +3,7 @@
 #include "GainSanitize.h"
 #include "engine/PackedStereoRing.h"
 #include "engine/EngineState.h"
+#include "engine/AsyncStereoResampler.h"
 #include "engine/RendererBus.h"
 #include "engine/StreamSink.h"
 #include "engine/BackingPlayer.h"
@@ -499,6 +500,8 @@ private:
     std::atomic<uint64_t> inputOverflowCount{0};
 
     // Pre-sized to outputBlockSize so the pull loop never allocates.
+    slopsmith::AsyncStereoResampler gp50Resampler;
+    bool gp50OutputResampling = false;
     std::vector<float> outputPullScratchL;
     std::vector<float> outputPullScratchR;
     juce::AudioBuffer<float> outputBackingBuffer;

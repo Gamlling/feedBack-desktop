@@ -3,6 +3,7 @@
 #include "AudioSanitize.h"
 
 #include <cmath>
+#include <algorithm>
 
 // SourceChain — implementation. Method bodies are moved verbatim from
 // AudioEngine (Phase 0 is a pure extraction; no behavioural change), with the
@@ -57,7 +58,9 @@ void SourceChain::processBlock(const float* const* inputData, int numInputChanne
                                int numSamples) noexcept
 {
     const float inGain = inputGain.load();
-    const int selectedCh = selectedInputChannel.load();
+    const bool externalWet = externalWetMonitor.load(std::memory_order_relaxed);
+    const int requestedChannel = selectedInputChannel.load();
+    const int selectedCh = externalWet ? (requestedChannel == 1 ? 1 : 0) : requestedChannel;
 
     // Copy input with gain, handling channel selection. Track how many output
     // channels we've filled so the "zero extras" pass below can clip to the right
@@ -224,6 +227,24 @@ void SourceChain::processBlock(const float* const* inputData, int numInputChanne
             pitchDetector.pushSamples(scratchPtr, numSamples);
             pushRawAudioFrame(scratchPtr, numSamples);
         }
+    }
+
+    // Hardware WET is independent of the dry detector/gate/tuner rings above.
+    // Do not process it through another amp/IR/EQ, nor let dry-only or automatic empty-chain
+    // muting on song loads silence it. Explicit full guitar kill still applies.
+    if (externalWet)
+    {
+        const int wet = 1 - selectedCh;
+        buffer.clear();
+        if (wet < numInputChannels && inputData[wet] != nullptr
+            && !monitorKill.load())
+        {
+            for (int ch = 0; ch < effectiveOutputChannels; ++ch)
+                for (int i = 0; i < numSamples; ++i)
+                    buffer.setSample(ch, i, (std::isfinite(inputData[wet][i]) ? std::clamp(inputData[wet][i], -2.0f, 2.0f) : 0.0f));
+            buffer.applyGain(chainOutputGain.load());
+        }
+        return;
     }
 
     // Process through signal chain (VSTs, NAM, IR)

@@ -1,4 +1,5 @@
 #include "AudioEngine.h"
+#include "engine/Gp50Profile.h"
 #include "AudioSanitize.h"
 #include "VSTTrace.h"
 
@@ -216,6 +217,9 @@ double AudioEngine::getLatencyMs() const
         return 0.0;
     }
 
+    if (slopsmith::gp50ProfileEnabled())
+        return getLatencyBreakdown().monitorTotalMs;
+
     int totalSamples = 0;
     if (auto* in = inputDeviceManager.getCurrentAudioDevice())
         totalSamples += in->getCurrentBufferSizeSamples() + in->getInputLatencyInSamples();
@@ -236,6 +240,10 @@ AudioEngine::LatencyBreakdown AudioEngine::getLatencyBreakdown() const
     b.duplex = duplexMode.load(std::memory_order_relaxed);
     if (sr <= 0.0) return b;
     const auto ms = [sr](double samples) { return (samples / sr) * 1000.0; };
+    const double outSr = state.outputSampleRate.load(std::memory_order_relaxed);
+    const auto outMs = [sr, outSr](double samples) {
+        return samples * 1000.0 / (outSr > 0 ? outSr : sr);
+    };
 
     if (b.duplex)
     {
@@ -255,8 +263,8 @@ AudioEngine::LatencyBreakdown AudioEngine::getLatencyBreakdown() const
         }
         if (auto* out = outputDeviceManager.getCurrentAudioDevice())
         {
-            b.deviceBufferMs += ms(out->getCurrentBufferSizeSamples());
-            b.outputLatencyMs = ms(out->getOutputLatencyInSamples());
+            b.deviceBufferMs += outMs(out->getCurrentBufferSizeSamples());
+            b.outputLatencyMs = outMs(out->getOutputLatencyInSamples());
         }
         // MEASURED ring residency — getLatencyMs() still reports the static
         // half-capacity estimate for compatibility; this is the live figure
@@ -272,7 +280,7 @@ AudioEngine::LatencyBreakdown AudioEngine::getLatencyBreakdown() const
     // a term no previous latency figure surfaced (deep-read 5).
     const auto busMetrics = rendererBus.metrics();
     if (busMetrics.enabled)
-        b.rendererBusMs = ms((double) busMetrics.fillFrames);
+        b.rendererBusMs = outMs((double) busMetrics.fillFrames);
     return b;
 }
 
@@ -785,8 +793,10 @@ void AudioEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
             (int) inputCallbackRegistered, (int) outputCallbackRegistered);
     currentSampleRate.store(sr, std::memory_order_relaxed);
     inputBlockSize.store(bs, std::memory_order_relaxed);
-    if (duplexMode.load(std::memory_order_relaxed))
+    if (duplexMode.load(std::memory_order_relaxed)) {
         outputBlockSize.store(bs, std::memory_order_relaxed);
+        state.outputSampleRate.store(sr, std::memory_order_relaxed);
+    }
 
     // Input callback uses outputBackingBuffer as DSP scratch in split mode.
     // Pre-size against input block size so the hot path can't allocate when
@@ -821,7 +831,10 @@ void AudioEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
     // device sources (deviceKey > 0) are prepared by their own extraInputAboutToStart
     // with THAT device's format — a primary restart must not clobber them with the
     // primary's sample rate / block size (they run on a different hardware clock).
-    pool.forEachActive([&](SourceChain& s) { if (s.getDeviceKey() == 0) s.prepare(sr, bs); });
+    pool.forEachActive([&](SourceChain& s) { if (s.getDeviceKey() == 0) {
+        s.prepare(sr, bs);
+        s.setExternalWetMonitor(slopsmith::gp50ProfileEnabled() && !duplexMode.load() && s.getId() == 0);
+    } });
 
     // Split mode preps the backing stretcher in audioOutputAboutToStart
     // instead — that callback owns the device the backing audio actually
@@ -903,12 +916,11 @@ void AudioEngine::audioOutputAboutToStart(juce::AudioIODevice* device)
         fprintf(stderr, "[AudioEngine] audioOutputAboutToStart: stored sr=%.0f differs from device sr=%.0f — using device\n",
                 srStored, srDev);
     }
-    // Propagate the authoritative rate to currentSampleRate so downstream
-    // consumers (audioOutputCallback's latency comp, getLatencyMs(),
-    // scoreChord's fallback) all see the same value. Without this, a
-    // device-side rate change (sleep/resume, format change) would leave
-    // currentSampleRate stuck at the input-side seed value.
-    if (sr > 0.0) currentSampleRate.store(sr, std::memory_order_relaxed);
+    // Output/backing keep their own hardware rate. Detection must retain
+    // the input rate; overwriting it here shifts detected pitch at 44.1/48.
+    if (sr > 0.0) state.outputSampleRate.store(sr, std::memory_order_relaxed);
+    gp50OutputResampling = slopsmith::gp50ProfileEnabled();
+    gp50Resampler.reset();
     // The output device drives backing playback in split mode, so this is
     // where the stretcher gets sized for that side.
     backing.prepare(sr, bs);
@@ -1148,6 +1160,15 @@ void AudioEngine::audioOutputCallback(const float* const* /*inputData*/,
     const int scratchCap = (int) outputPullScratchL.size();
     const int outSamples = juce::jmin(numSamples, scratchCap);
 
+    if (gp50OutputResampling)
+    {
+        const int produced = gp50Resampler.render(outputRing, outputPullScratchL.data(),
+            outputPullScratchR.data(), outSamples, currentSampleRate.load(),
+            state.outputSampleRate.load(), inputBlockSize.load());
+        if (produced < outSamples) outputUnderflowCount.fetch_add(1, std::memory_order_relaxed);
+    }
+    else
+    {
     uint64_t r = outputRing.readIndex.load(std::memory_order_relaxed);
     const uint64_t w = outputRing.writeIndex.load(std::memory_order_acquire);
 
@@ -1188,6 +1209,7 @@ void AudioEngine::audioOutputCallback(const float* const* /*inputData*/,
         outputUnderflowCount.fetch_add(1, std::memory_order_relaxed);
     }
     outputRing.commitRead(r + (uint64_t) consumeCount);
+    }
 
     buffer.clear();
     const int copyChannels = juce::jmin(numOutputChannels, 2);
@@ -1306,7 +1328,7 @@ void AudioEngine::audioOutputCallback(const float* const* /*inputData*/,
 bool AudioEngine::pushRendererAudio(const float* interleavedLR, int frames, double sourceRate)
 {
     // Producer-side resample + publish live on RendererBus (engine/RendererBus.h).
-    return rendererBus.push(interleavedLR, frames, sourceRate, getCurrentSampleRate());
+    return rendererBus.push(interleavedLR, frames, sourceRate, state.outputSampleRate.load());
 }
 
 int AudioEngine::pullRendererBus(juce::AudioBuffer<float>& dest, int numSamples)

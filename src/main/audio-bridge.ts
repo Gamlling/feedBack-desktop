@@ -227,7 +227,9 @@ function writeAudioSettings(settings: unknown): boolean {
 const vstSlotPaths = new Map<number, string>();
 
 function loadNativeAddon(): AudioModule | null {
-    const addonPaths = [
+    const addonPaths = process.env.FEEDBACK_GP50_SPLIT === '1' ? [
+        path.join(process.resourcesPath || '', 'gp50-audio', 'slopsmith_audio.node'),
+    ] : [
         // Development build
         path.join(__dirname, '..', '..', 'build', 'Release', 'slopsmith_audio.node'),
         // Packaged build (unpacked from asar, the default for electron-builder asarUnpack entries)

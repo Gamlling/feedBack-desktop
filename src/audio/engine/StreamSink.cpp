@@ -110,7 +110,7 @@ void StreamSink::deviceAboutToStart(juce::AudioIODevice* device)
     if (device == nullptr) return;
     const int bs = device->getCurrentBufferSizeSamples();
     double sr = device->getCurrentSampleRate();
-    if (sr <= 0.0) sr = state.currentSampleRate.load(std::memory_order_relaxed);
+    if (sr <= 0.0) sr = state.outputSampleRate.load(std::memory_order_relaxed);
     sinkBlockSize.store(bs, std::memory_order_relaxed);
     sinkSampleRate.store(sr, std::memory_order_relaxed);
     const int cap = juce::jmax(bs, 2048);
@@ -192,7 +192,7 @@ juce::String StreamSink::open(const juce::String& typeName, const juce::String& 
     juce::AudioDeviceManager::AudioDeviceSetup setup;
     setup.inputDeviceName  = "";
     setup.outputDeviceName = resolved;
-    setup.sampleRate = state.currentSampleRate.load(std::memory_order_relaxed);
+    setup.sampleRate = state.outputSampleRate.load(std::memory_order_relaxed);
     setup.bufferSize = state.outputBlockSize.load(std::memory_order_relaxed);
     setup.useDefaultInputChannels = false;
     setup.useDefaultOutputChannels = false;
@@ -207,7 +207,7 @@ juce::String StreamSink::open(const juce::String& typeName, const juce::String& 
     auto* dev = manager.getCurrentAudioDevice();
     if (! dev) return fail("no stream output device after setup");
     const double devSr = dev->getCurrentSampleRate();
-    const double engineSr = state.currentSampleRate.load(std::memory_order_relaxed);
+    const double engineSr = state.outputSampleRate.load(std::memory_order_relaxed);
     if (engineSr > 0.0 && std::abs(devSr - engineSr) > 0.5)
         return fail("Stream output sample rate (" + juce::String(devSr)
              + ") must match the engine rate (" + juce::String(engineSr)

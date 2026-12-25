@@ -34,6 +34,7 @@ struct EngineState
     // is lock-free on the platforms we ship; hot reads use relaxed since the
     // consumer just wants the latest observable value, not a sync point.
     std::atomic<double> currentSampleRate{48000.0};
+    std::atomic<double> outputSampleRate{48000.0};
     // Split mode allows different input vs output block sizes; the ring
     // absorbs the asymmetry. DSP prepares against input; backing resampler
     // against output.

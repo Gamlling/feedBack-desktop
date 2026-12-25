@@ -132,6 +132,7 @@ public:
     float getInputGain() const { return inputGain.load(); }
     void setChainOutputGain(float gain) { chainOutputGain.store(slopsmith::sanitizeMasterGain(gain)); }
     float getChainOutputGain() const { return chainOutputGain.load(); }
+    void setExternalWetMonitor(bool enabled) { externalWetMonitor.store(enabled); }
     void setInputChannel(int channel) { selectedInputChannel.store(channel); }
     int getInputChannel() const { return selectedInputChannel.load(); }
     // Which physical input device this source captures from. 0 = the primary
@@ -226,6 +227,7 @@ private:
     std::atomic<float> chainOutputGain{1.0f};
     std::atomic<float> currentInputLevel{0.0f};
     std::atomic<float> inputPeak{0.0f};
+    std::atomic<bool> externalWetMonitor{false};
     std::atomic<int> selectedInputChannel{-1}; // -1 = mono mix
     std::atomic<int> deviceKey{0};             // 0 = primary input device
     std::atomic<double> verifierAutoOffset{0.0}; // engine: device-latency delta

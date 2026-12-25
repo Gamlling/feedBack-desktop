@@ -1,0 +1,56 @@
+Corresponding source and reproduction notes
+
+Zrodla_GP50.zip contains the complete tracked desktop project snapshot with
+the GP50 modifications and new files. It does not duplicate Git submodules;
+their exact revisions are listed below. The unmodified core application and
+the original application archive are supplied by the existing installation.
+Only dist/main/audio-bridge.js is changed inside the supplied app.asar.
+
+Base desktop: 00653cf4cef8ef7b3753f9f257cb1d7e0638fa94
+Mirror: https://github.com/CarterMoody/feedBack-desktop
+Clone the mirror, fetch that commit, check it out, overlay Zrodla_GP50.zip
+and run git submodule update --init --recursive.
+
+Build using the repository's Windows build requirements, Node 22,
+Electron 35.0.0 headers/import library, CMake >=3.22 and a Windows C++
+toolchain compatible with MSVC. Install npm dependencies (npm ci).
+The upstream scripts/build-audio.sh and WINDOWS_BUILD_REQUIREMENTS.md
+provide the normal Windows build path. Build target: slopsmith_audio.
+The source is standard C++20 and also builds with the MSVC ABI cross-tools.
+
+This delivery was compiled using clang-cl 23.1.7, LLVM lld-link,
+Microsoft SDK/CRT acquired via xwin 0.10.0, CMake 4.5.1 and Ninja.
+Static MSVC runtime: CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded.
+CMAKE_JS_INC: Electron 35.0.0 node_headers/include/node.
+CMAKE_JS_LIB: Electron 35.0.0 win-x64/node.lib and delayimp.lib.
+CMAKE_JS_SRC: node_modules/cmake-js/lib/cpp/win_delay_load_hook.cc.
+Windows linker: /DELAYLOAD:node.exe (supports the renamed Electron host).
+JUCE_BUILD_HELPER_TOOLS=ON was used for the cross-build; no JUCE helper
+executable is shipped. SLOPSMITH_BUILD_TESTS=OFF for the Windows target.
+
+JUCE Windows includes require a case-insensitive SDK view. On Linux the
+SDK compatibility symlinks used were Dbghelp.h -> DbgHelp.h and matching
+library case aliases DbgHelp.lib, Dwrite.lib, D2d1.lib and DComp.lib.
+No JUCE framework sources were modified.
+
+Test command (Linux, no audio devices required):
+g++ -std=c++20 -O2 -Wall -Wextra -Werror tests/gp50_resampler.cpp -o gp50-test
+./gp50-test
+
+Enable the dedicated routing only with FEEDBACK_GP50_SPLIT=1 before
+launching Electron. This flag selects resources/gp50-audio/slopsmith_audio.node.
+Without the flag the original module loading paths remain in effect.
+
+Top-level pinned submodules:
+JUCE: 9971c75b2c9d28d8c79d017180bdb3ea58f21158
+NAM: 9c7b185de346fe0725dea537bcee4bc38b5bb6d6
+RTNeural: 1fb1f075a5d66e85bfc8f488c3f3626840cb3a1d
+signalsmith-linear: 88c701ce8d581946de5ee587848cde4a572ed6b5
+signalsmith-stretch: 57b93f4e9206a089a45387eaa39bdc9f310d3308
+ONNX Runtime: 1.20.1 (pinned URL/hash in cmake/onnxruntime.cmake)
+
+No Windows hardware or Windows application launch test was performed.
+
+Test2: independent input/output periods. ASIO selector now exposes input
+periods only. WASAPI uses a supported output period selected independently.
+Resampler prefill: ceil(outputBlock * inputRate / outputRate) + 2 * inputBlock + 8.
